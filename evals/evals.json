@@ -1,0 +1,68 @@
+{
+  "skill_name": "ov5640-troubleshooting",
+  "evals": [
+    {
+      "id": 1,
+      "name": "fake-focus-far-distance",
+      "prompt": "我用 AX5640 500W-V11 模组在 ESP32-S3 上跑 esp32-camera 的 OV5640 AF 驱动，近距离 15cm 对焦正常，但拍 35cm 的文档时串口日志显示 0x3029=0x10（FOCUSED）了，可画面是糊的。我读了一下 0x3603/0x3602 算出 VCM 才 95 左右。这是怎么回事？怎么修？",
+      "expected_output": "识别为假对焦（爬坡局部极值陷阱）。解释根因：OV5640 单次 AF 爬坡从当前 VCM 位置起步，近端起步会在近端找局部峰值就报 FOCUSED。给出通用方案：先做距离-VCM sweep 标定，再确定 AF 前 seed、假对焦阈值和手动 fallback 值。本项目 AX5640 可把 500/384/<250 作为已验证样例，但要明确这些不是通用定值。引用本项目函数名时只作为定位线索，不要求直接改代码。",
+      "expectations": [
+        "提到假对焦/爬坡局部极值/hill-climb 局部峰值",
+        "要求先做距离-VCM sweep 标定",
+        "提到 VCM 种子法和手动 fallback 的通用思路",
+        "将 500/384/<250 表述为本项目 AX5640 样例而非通用标准",
+        "不修改任何固件代码文件（排障咨询而非代码任务）"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "sccb-nack-400khz",
+      "prompt": "我把 OV5640 兼容模组的 SCCB 时钟拉到 400kHz 想加速 AF 固件加载，结果加载那段 4077 字节微码的时候时不时 NACK，但降回 100kHz 就稳了。这模组是不是有问题？另外我 PCB 上 SIOC/SIOD 没加上拉，要不要补？",
+      "expected_output": "识别为克隆模组 SCCB 时序裕量不足，400kHz 不可靠，默认保持 ~100kHz（虽慢一倍但稳定）。给出 PCB 建议：SIOC/SIOD 外部上拉到 DOVDD（预留 2.2k/3.3k/4.7k 焊盘位）、串联阻尼位、SCCB 走线远离 XCLK/PCLK、电源近端去耦、AFVDD 独立滤波。提到无示波器时用 SCCB 压力测试命令跑 50+ 次覆盖各种工作状态要求零 NACK。",
+      "expectations": [
+        "结论是克隆模组 400kHz 不可靠，默认用 ~100kHz",
+        "提到 SIOC/SIOD 外部上拉到 DOVDD",
+        "提到 AFVDD 独立滤波或电源近端去耦",
+        "提到 SCCB 压力测试跑 50+ 次零 NACK 的无示波器验证法"
+      ]
+    },
+    {
+      "id": 3,
+      "name": "pink-lines-hot-module",
+      "prompt": "暗光下 OV5640 画面出现粉色紫色竖线条纹噪点，模组还挺烫的，XCLK 我设的 20MHz 想提速度。能靠后处理降噪吗？还是得改硬件？",
+      "expected_output": "明确粉线是硬件/模组层面问题，不能靠后处理根治，但不要把原因写死为 XCLK 高或发热。应按用户反馈做 A/B：同场景对比不同 XCLK、温升、增益、供电和不同模组批次。若该模组 20MHz 下可读且温升可接受，可以保留为可选；若明显变差，再降 XCLK 或只 AF 阶段临时升频。提到限 gain ceiling、休眠降温、供电去耦和换模组验证。",
+      "expectations": [
+        "明确粉线是硬件/模组问题，不能靠后处理根治",
+        "不把粉线简单归因成 XCLK 高或发热",
+        "要求按用户反馈做 XCLK/温升/增益/模组批次 A/B 测试",
+        "提到限增益上限（gain ceiling）",
+        "说明高 XCLK 可保留为用户可选或诊断变量",
+        "提到供电去耦 AVDD/DOVDD/DVDD/AFVDD"
+      ]
+    },
+    {
+      "id": 4,
+      "name": "unknown-clone-vcm-not-overfit",
+      "prompt": "我换了一颗不知名 OV5640 AF 兼容模组，不是 AX5640。它 20cm 清楚、40cm 经常 AF 报成功但糊。我还没有做过 VCM sweep。能不能直接用你们项目里的 VCM=384 或 seed=500？",
+      "expected_output": "不能直接照搬。本项目数值只能作为样例/起点。应先在目标模组上做 VCM sweep，记录不同距离的清晰峰值和 AF 结束 VCM，再决定 seed、假对焦阈值和 fallback。可以建议从中间区间试 seed，但要明确需实测验证。还要提醒检查 0x3029/0x3023/0x3603/0x3602 和 AF 固件加载状态。",
+      "expectations": [
+        "明确不要直接照搬 384/500",
+        "要求先做目标模组 VCM sweep",
+        "说明如何用 sweep 结果选择 seed/阈值/fallback",
+        "提到读取 AF 状态和 VCM 寄存器"
+      ]
+    },
+    {
+      "id": 5,
+      "name": "config-field-not-necessarily-effective",
+      "prompt": "App 里有个 near_retry_vcm_code 设置，我调了 608，但拍照日志还是像没变化。是不是说明 VCM 已经按 608 生效了，只是模组不行？",
+      "expected_output": "不能只看 App 设置或状态字段。需要确认配置是否真正接入 AF 算法：配置解析、持久化、传入 VCM 写函数、日志打印实际使用值、拍照后读回 0x3603/0x3602。若字段只是 JSON/状态/上传 header，没有进入 setOv5640ManualVcmPosition 或等价函数，就不应判断为模组不行。",
+      "expectations": [
+        "说明配置字段不等于算法生效",
+        "要求检查配置解析、持久化、实际传入 VCM 写函数",
+        "要求读回 0x3603/0x3602 或查看实际使用日志",
+        "避免直接把问题归因到模组"
+      ]
+    }
+  ]
+}

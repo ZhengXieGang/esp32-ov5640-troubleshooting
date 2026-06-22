@@ -1,0 +1,294 @@
+# AF（自动对焦）排障
+
+> 本文件是 `SKILL.md` 症状 A 的深度参考。本项目代码（`firmware/src/main.cpp`、`firmware/lib/esp32-camera/sensors/ov5640_af.c`）只是一个已验证实现样例；跨项目使用时，以目标模组的实测 VCM sweep、SCCB 日志和实际驱动代码为准。
+
+经验模组：AX5640 500W-V11、FD5640。MC5640 未实测。
+
+## 目录
+
+1. [AF 固件加载基础](#af-固件加载基础)
+2. [假对焦（爬坡局部极小值陷阱）](#假对焦爬坡局部极小值陷阱)
+3. [VCM 种子法（通用方法）](#vcm-种子法通用方法)
+4. [near-retry 固件重载路径](#near-retry-固件重载路径)
+5. [假对焦直接 fallback（阈值需标定）](#假对焦直接-fallback阈值需标定)
+6. [AF 固件运行后 VCM 驱动模式问题（已知限制）](#af-固件运行后-vcm-驱动模式问题已知限制)
+7. [克隆模组 ACK 不清零容错](#克隆模组-ack-不清零容错)
+8. [AF 超时后状态永久损坏](#af-超时后状态永久损坏)
+
+---
+
+## AF 固件加载基础
+
+OV5640 AF 依赖约 4KB 级固件微码，通过 SCCB 加载到传感器内部 AF MCU。具体加载流程以目标驱动/数据手册为准；排障重点应放在是否加载成功、SCCB 是否 NACK、AF 状态是否进入 IDLE，而不是某个驱动的实现细节。
+
+**加载流程（实测验证）：**
+
+1. 写 `0x3000 = 0x20`：复位 AF MCU。
+2. 逐字节写入 AF 固件微码（本项目样例约 4077 字节）。
+3. 清命令/ACK/参数寄存器（`0x3022`–`0x3028`）。
+4. 写 `0x3029 = 0x7F`：清固件状态。
+5. 写 `0x3000 = 0x00`：启动 AF MCU。
+6. 轮询 `0x3029` 等待 `0x70`（IDLE）。
+
+**耗时（默认 SCCB ~100kHz）：** 约 2030–2043ms。400kHz 下约 934–947ms，但克隆模组 400kHz 会 NACK（见 `sccb-xclk-power-noise.md`）。稳定性优先，默认保持 100kHz。
+
+**AF 命令寄存器：**
+
+| 寄存器 | 地址 | 用途 |
+| --- | --- | --- |
+| CMD_MAIN | `0x3022` | 主命令（写入触发 AF 动作） |
+| CMD_ACK | `0x3023` | 命令确认，`0x01`=待处理，`0x00`=已接受 |
+| PARA0–4 | `0x3024`–`0x3028` | 命令参数 |
+| FW_STATUS | `0x3029` | 固件状态 |
+
+**常用命令：**
+
+| 命令值 | 含义 |
+| --- | --- |
+| `0x01` → `0x08` | Release Focus（先写 0x01 再写 0x08） |
+| `0x03` | 单次自动对焦（Single AF） |
+| `0x04` | 连续自动对焦（Continuous AF） |
+
+**固件状态值：**
+
+| 值 | 含义 |
+| --- | --- |
+| `0x70` | IDLE（固件就绪） |
+| `0x10` | FOCUSED（对焦完成） |
+| 其他非 0x70/0x10 | BUSY（进行中） |
+
+> **重要：正常使用不要启用连续 AF。** 连续 AF 让镜头马达和 AF MCU 持续工作，导致发热和功耗。预览只构图，拍照前执行一次单次 AF。
+
+---
+
+## 假对焦（爬坡局部极小值陷阱）
+
+**这是 OV5640 AF 在兼容 AF 模组上很常见、很隐蔽的问题。**
+
+**现象：** 30cm 以上距离（中远距）拍照时，AF 报告对焦成功（`0x3029 = 0x10` FOCUSED），但画面模糊。15cm 近距离可正常对焦。
+
+**根因：** OV5640 单次 AF 是基于对比度（contrast）的爬坡法（hill-climb），关键特性：
+
+1. **爬坡起点是当前 VCM 位置**，不是从无穷远扫描。
+2. 爬坡只向一个方向搜索，找到对比度极大值就停。
+3. 当前 VCM 在近端（小值）时，爬坡在近端找到小峰值就报告 FOCUSED——局部极小值（假对焦）。
+
+**VCM 为何在近端：** 相机断电/PWDN 后 VCM 回默认位置（接近近端，实测约 0–42）；上次对焦失败后 VCM 停在近端；release-focus 会重置 VCM。下次单次 AF 从近端起步，在近端找到局部峰值就报成功，镜头根本没走到中远距。
+
+**判断方法：不要只看 `FOCUSED` 状态，要把 VCM 和距离联系起来。**
+
+1. 拍摄多个已知距离（例如 15cm、25cm、35cm）的同一高对比度文字目标。
+2. 记录每次 AF 结束后的 `0x3029`、`0x3023` 和 VCM（`0x3603`/`0x3602`）。
+3. 做手动 VCM sweep，找出每个距离的清晰峰值。
+4. 若 AF 报 `FOCUSED`，但 VCM 落在与目标距离明显不符的端点或局部峰值，就按假对焦处理。
+
+**本项目 AX5640 样例（不是通用定值）：**
+- 35cm 正确对焦 VCM 值约 384（center_lap 峰值）。
+- 假对焦时 VCM 停在 42 左右，`0x3029` 却报 `0x10` FOCUSED。
+- 15cm 能对焦是因为正确焦点 VCM 约 608，从近端起步的爬坡能到达（近距峰值就在近端附近）。
+
+---
+
+## VCM 种子法（通用方法）
+
+**核心思路：发起单次 AF 命令前，手动把 VCM 设到中远距起始位置，让爬坡从中远距开始搜索。**
+
+**VCM 寄存器格式（datasheet table 3-2 / 7-6）：**
+
+```
+0x3603[5:0] = code[9:4]   （高 6 位）
+0x3603[6]   = 保留（写时保持原值 & 0x40）
+0x3602[7:4] = code[3:0]   （低 4 位）
+0x3602[3:0] = slew mode   （0x09 = 多码快速步进，减少镜头振铃）
+```
+
+VCM code 范围 0–1023。下面是本项目 AX5640 模组的 vcm_sweep 样例值；不同传感器批次、镜头、供电和模组驱动器会改变映射，必须自行标定。
+
+| 距离 | 正确对焦 VCM 值（AX5640 实测） | 说明 |
+| --- | --- | --- |
+| 15cm | ~608 | 真近距对焦区间，<250 的都不会落这 |
+| 25cm | ~500–650 区间 | 真近距对焦，fakeFocus 阈值 <250 安全低于此 |
+| 30cm | ~400（曲线估计） | |
+| 35cm | **~384**（center_lap 峰值 1099） | **主用例，fakeFocus fallback 目标值** |
+| 40cm | ~350（投影） | |
+
+> **不要跨模组照搬：** 早期同项目文档曾记录 15cm~270、35cm~440，后续实测同类模组又变为 15cm~608、35cm~384。VCM 数值对镜头/模组差异很敏感，先 sweep 再定阈值。
+
+**通用实现要点：**
+
+1. 在 release-focus **之后**、AF 命令**之前**插入种子逻辑。
+   - 必须 release 之后：release 会重置 VCM，先种子会被覆盖。
+   - 必须 AF 命令之前：爬坡需从种子位置开始。
+2. 读当前 VCM；若它落在已标定的“错误端点区间”，手动写到一个中间/目标距离的 seed。
+3. 等 120ms 让镜头物理到位，再发起 AF 命令。
+
+本项目 AX5640 样例：`sendOv5640AfCommandStart` 在当前 VCM <300 时 seed 到 500，等待 120ms。
+
+```c
+// release-focus 完成后，AF 命令发起前
+if (command == AF_TRIG_SINGLE_AUTO_FOCUS) {
+    uint16_t currentVcm = readOv5640VcmPosition(sensor);
+    if (currentVcm != UINT16_MAX && currentVcm < 300) {
+        setOv5640ManualVcmPosition(sensor, 500, 120, "af-far-seed");
+    }
+}
+// 然后写 0x3023=0x01, 0x3022=0x03 触发单次 AF
+```
+
+**如何选 seed：** seed 应落在目标工作距离的中间区间，而不是极近或极远端。以本项目 AX5640 为例，500 能覆盖 10–40cm 常用文档拍摄范围；但在另一颗镜头上，500 可能并不是合理起点。选择前先用手动 VCM sweep 找 15cm、25cm、35cm 的清晰峰值。
+
+**VCM 读写函数（`setOv5640ManualVcmPosition` / `readOv5640VcmPosition`）：**
+
+- 读：`((0x3603 & 0x3F) << 4) | ((0x3602 >> 4) & 0x0F)`
+- 写：`0x3603 = (before & 0x40) | ((code >> 4) & 0x3F)`，`0x3602 = ((code & 0x0F) << 4) | 0x09`
+- 写后 `delay(settleMs)`，读回 readback 校验 `readback == code`。
+
+> **setOv5640ManualVcmPosition 的 settle 限制：** `constrain(settleMs, 20, 1200)`，不在 [20, 1200] 内会被夹紧。
+
+---
+
+## near-retry 固件重载路径
+
+种子法不能 100% 消除假对焦。当首次单次 AF 失败（AF 真的搜索过但没到 FOCUSED），可进入 near-retry 路径。本项目对应函数名是 `runOv5640NearRetryAutofocus`，只作为定位线索。
+
+**为什么不是简单重新 seed：** OV5640 爬坡从给定起点是确定性的，直接重新 seed 同一场景往往收敛回同一局部极小值。旧固件曾试过固定 far seed=840，但有两个问题：(1) 绕过 AF MCU 的镜头控制器，固件内部"当前位置"状态与物理镜头不一致，后续爬坡仍可能出错；(2) 840 假设失败总是"卡在近端"，中距失败拿到同样的近种子仍卡住。
+
+**robust 方案：重载 AF 固件 + 重新 seed + 再发单次 AF。** 重载把镜头停到已知复位位置并清除 MCU 位置跟踪，下次爬坡从干净的无穷远偏置起步，而不是上次拍照的残留位置。
+
+**流程：**
+
+1. `stopOv5640Autofocus` 停当前 AF，让重载路径看到静止的 MCU。
+2. `reloadOv5640AutofocusFirmware`：重载固件微码（~2s）。
+3. 重载后重新 seed 到已标定的中间/目标距离区间，再等待镜头 settle。本项目 AX5640 样例是 seed=550 + 200ms settle。
+4. 再发 `AF_TRIG_SINGLE_AUTO_FOCUS`，用剩余预算等待 focused。
+
+```c
+stopOv5640Autofocus(sensor, "near-retry-stop");
+reloadOv5640AutofocusFirmware(sensor, context);
+setOv5640ManualVcmPosition(sensor, 550, 200, "near-retry-far-seed");
+sendOv5640AfCommandStart(sensor, AF_TRIG_SINGLE_AUTO_FOCUS, context);
+waitOv5640SingleAutofocusFocused(sensor, remainingTimeoutMs, context);
+```
+
+**预算管理（重要）：** near-retry 用 `retryDeadlineMs = millis() + timeoutMs` 一次性快照截止时间。固件重载（blob 上传 + boot）+ 新单次 AF 等待可能合计超过单周期 timeout，最后一次尝试会把总 AF 时间推过笔的 300s 上限。剩余预算 = `max(1000, deadline - now)`，至少留 1s 才有意义。
+
+**near-retry 只在 AF 真的搜索过（`sawActivity`）但失败时进入。** 命令根本没被接受的情况通常应先排 SCCB/ACK/固件加载，不要盲目套 VCM seed。
+
+**配置链路审查：** 如果 App、串口或 JSON 里有 `near_retry_vcm_code` / `manual_vcm` 之类配置，必须确认它真的被 AF 代码使用。检查点包括：配置解析、持久化、传入 `setOv5640ManualVcmPosition` 或等价 VCM 写函数、日志里打印的是“实际使用值”而不是“配置值”。否则它只是 UI/状态字段，不能当作对焦算法已经可调。
+
+---
+
+## 假对焦直接 fallback（阈值需标定）
+
+near-retry 完整路径（重载 + seed + 重 AF）可能很慢。若已经确认是假对焦（AF 报 FOCUSED 但 VCM 落在错误区间），直接 fallback 到标定好的手动 VCM 通常比再跑一次 AF 更可靠。
+
+**本项目 AX5640 样例：固件里有两套独立 fallback，阈值和值不同，不要混淆：**
+
+| 路径 | 触发条件 | 阈值 | fallback VCM | 定位线索 |
+| --- | --- | --- | --- | --- |
+| **fakeFocus 直接 fallback**（主路径） | AF 报 FOCUSED 但 VCM 卡近端 | **< 250** | **384**（`kFallbackVcm`） | `runOv5640SingleAutofocusCycle` |
+| **near-retry 兜底**（双保险） | near-retry 后仍卡近端 | **< 180** | **440** | `runOv5640NearRetryAutofocus` |
+
+### fakeFocus 直接 fallback（主路径）
+
+**检测条件（全部满足）：**
+- `ok`（AF 命令成功）
+- `allowFirmwareReloadRetry`
+- `gLastAfDiagnostics.fwAfter == FW_STATUS_S_FOCUSED`（固件报对焦完成）
+- `vcmAfterFocus != UINT16_MAX`
+- **`vcmAfterFocus < 250`**
+
+**阈值怎么定：** 阈值必须低于该模组真实近距对焦区间，否则会把清晰近距误判成假对焦。本项目 AX5640 曾从 <180 调到 <250，因为 180–250 也会出现假对焦，而真实 15–25cm 对焦在 500–650。这个逻辑可复用，数值不能直接复用。
+
+**fallback 动作：**
+1. `stopOv5640Autofocus`。
+2. `holdOv5640AfMcuReset`：保持 AF MCU 复位（`0x3000=0x20`），让固件不干扰 VCM 寄存器写入。
+3. `setOv5640ManualVcmPosition(sensor, kFallbackVcm=384, 200, "fake-focus-fallback-vcm")`。
+4. `gOv5640AfFallbackApplied = true`，`ok = true`。
+
+**fallback 值怎么定：** fallback 应该取目标产品最常见拍摄距离的 VCM sweep 峰值。以本 AX5640 样例，35cm 文档拍摄最佳 VCM=384；旧值 440 明显偏离峰值。另一个项目若主场景是 20cm 或镜头不同，应重新标定。
+
+> **这是 skill 文档初版踩过的坑：** 早期把某次代码里的阈值和值写得像通用答案，后来同项目实测又改了标定。今后回答必须先讲“如何标定和判断”，再给本项目数值作为样例。
+
+**耗时：** 直接 fallback 约 0.2s（vs near-retry 8s）。也省了不必要的 sensor + AF-MCU 功耗。
+
+### near-retry 兜底（双保险）
+
+即使走了 near-retry（AF 没到 FOCUSED 的情况），retry 后若仍 `finalVcm < 180`（比主路径的 250 更严格，因为 near-retry 已经尝试过重载仍未解决），也 fallback 到手动 440 + hold reset。本项目在 `runOv5640NearRetryAutofocus` 里实现。
+
+> near-retry 兜底用更严的 <180 阈值和不同的 440 值，是有意的：near-retry 路径已经是"重载后再试"的第二次机会，能走到这步兜底说明问题很顽固，用 440（偏中远距）作为保底。主路径 fakeFocus 用 384（35cm 实测峰值）追求主用例最优。
+
+---
+
+## AF 固件运行后 VCM 驱动模式问题（已知限制）
+
+**未完全解决，记录为已知限制。**
+
+**现象：** AF 固件运行后，直接写 VCM 寄存器（`0x3603`/`0x3602`），SCCB 读回值正确（readback 匹配），但镜头不一定物理移动。导致 fallback 路径拍出的 JPEG 比手动 VCM 路径小约 20%。
+
+**根因：** AF 固件运行后 `0x3603` 的 bit 6（`0x40`）可能被设置（固件接管 VCM 控制模式）。此模式下直接写 VCM code 被接受但可能不生效——固件继续用自己的算法控制 VCM。
+
+**部分缓解：** 写 VCM 前先 `holdOv5640AfMcuReset`（`0x3000=0x20`），固件不干扰 VCM 写入。写完可保持复位（不再需要 AF）或释放复位。
+
+```c
+void holdAfMcuReset(sensor_t *sensor) {
+    clearAfCommandState(sensor);
+    writeReg(sensor, 0x3029, 0x7F);   // 清固件状态
+    writeReg(sensor, 0x3000, 0x20);   // 复位 AF MCU
+}
+// 然后写 VCM 寄存器
+```
+
+**实测：** `holdAfMcuReset` + 直接写 VCM 比不 hold 效果好，但 fallback 路径 JPEG 仍偏小。当前接受为可用限制，因 VCM 种子法让 fallback 极少被触发。
+
+**保留 `0x3603` bit 6：** 写 VCM 时 `(reg3603Before & 0x40) | ((code >> 4) & 0x3F)`，保留原 bit 6，只覆盖低 6 位 code。
+
+---
+
+## 克隆模组 ACK 不清零容错
+
+**现象：** AX5640 发 AF 命令后，`0x3023`（CMD_ACK）有时不清零，或清零时机与官方时序不一致。严格等 ACK 清零才认为命令被接受，会导致不必要超时。
+
+**方案：** 不要只依赖 ACK 清零。任一条件视为"命令已被接受"：
+
+1. `ACK == 0x00`（ACK 清零）。
+2. `FW_STATUS` 进 BUSY（非 IDLE、非 FOCUSED）。
+3. `FW_STATUS` 从非 FOCUSED 变为 FOCUSED（直接跳到完成）。
+
+```c
+bool commandAccepted =
+    acceptedByStatus ||                          // 状态进入 busy 或跳 focused
+    ackCleared ||                                // ACK 清零
+    (fwAfter == FOCUSED && statusBefore != FOCUSED) ||  // 直接跳 focused
+    isOv5640AutofocusBusy(fwAfter);              // busy
+```
+
+**release-focus 也要容错：** 不要每次 AF 前无条件发 release（`0x3022=0x08`）。只在检测到以下状态才 release：
+- `FW_STATUS == FOCUSED`
+- AF 处于 BUSY
+- `CMD_MAIN` 残留 pause/release 命令
+- `ACK` 非零且状态非 IDLE
+
+空闲状态下无条件发 release 会让克隆模组白等 ACK 超时。
+
+---
+
+## AF 超时后状态永久损坏
+
+**现象：** AF 任务超时后，`gOv5640AfTaskRunning` 等状态标志没清除，导致后续所有 AF 操作被跳过（"AF 永久跳过" bug）。
+
+**方案：** `forceCameraHardwareSleep` 的超时分支必须清理 AF 任务状态：
+
+1. `vTaskDelete` 残留的 AF 任务（兜底，不作为常规手段）。
+2. 清除三个状态标志：`gOv5640AfTaskRunning`、`gOv5640AfReady`、`gOv5640AfTaskAbortRequested`。
+
+> 反复出现 `deferred AF task timed out` 日志说明 AF 真的卡死，要单独排查根因，不要用 `vTaskDelete` 掩盖。
+
+---
+
+## 参考
+
+- 本项目 AF 驱动：`firmware/lib/esp32-camera/sensors/ov5640_af.c`
+- 本项目 AF 固件微码：`firmware/lib/esp32-camera/sensors/private_include/ov5640_af_firmware.h`
+- 本项目 AF 调用层：`firmware/src/main.cpp`（函数名：`sendOv5640AfCommandStart`、`runOv5640NearRetryAutofocus`、`runOv5640SingleAutofocusCycle`、`setOv5640ManualVcmPosition`）
+- Espressif `esp32-camera` OV5640 驱动：<https://github.com/espressif/esp32-camera/blob/master/sensors/ov5640.c>

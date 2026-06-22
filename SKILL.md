@@ -1,0 +1,92 @@
+---
+name: ov5640-troubleshooting
+description: 排查 ESP32/ESP32-S3 上 OV5640 兼容自动对焦摄像头模组（AX5640、FD5640、FB5640 等 AF 克隆模组）的硬件/固件故障时使用本 skill。本 skill 适用于摄像头模组本身出问题的场景：AF 对焦失败或假对焦（AF 报成功但画面模糊、hill-climb 爬坡陷入局部极值）、VCM/音圈马达写寄存器后无动作、AF 固件/微码加载或校验失败、SCCB/I2C 返回 NACK、模组异常发热或待机漏电、低光粉色竖线/噪点、曝光上限被 AEC 绕过、AF 状态机卡住不推进。寄存器 0x3022、0x3029、0x3602、0x3603 出现在摄像头调试语境中是强触发信号。即使用户没说 "OV5640"，只要提到 AX5640/FD5640/兼容 AF 模组、esp32-camera AF、VCM seed、爬坡假对焦也应触发。不要触发：系统级 ESP32 功耗预算优化（摄像头仅是多个外设之一）、WiFi/BLE 问题、镜头清洁、屏幕集成、通用 OV5640 数据手册查阅、OV2640/其他传感器、STM32/非 ESP32 平台、JPEG 上传协议。
+---
+
+# OV5640 兼容模组排障
+
+本 skill 用于排查 OV5640 及其兼容 AF 模组的真实硬件/固件问题。它沉淀了 ESP32-S3-PICO-1 + AX5640 500W-V11 / FD5640 的实机经验，但这些经验只是可复测样本，不是所有 OV5640 模组的通用定值。回答时先给通用诊断方法，再把本项目数值作为参考起点。
+
+## 经验边界（先确认适用性）
+
+| 维度 | 覆盖 | 不覆盖 |
+| --- | --- | --- |
+| 模组 | AX5640 500W-V11、FD5640（OV5640 AF 兼容 DVP 模组） | MC5640（尚未实际使用，不要把这里的结论直接套用） |
+| 平台 | ESP32-S3-PICO-1，长时间实机调试 | 其他 MCU 可参考寄存器层面结论，但时序/驱动细节需自行验证 |
+| 驱动 | Espressif `esp32-camera` OV5640 驱动 + OV5640 AF 固件微码 | 非 esp32-camera 的私有驱动 |
+
+> 遇到 MC5640 时：明确告知"本 skill 经验不覆盖 MC5640"，可参考 `references/mc5640`（本项目）的资料做下一版设计，但不能直接套到已打板硬件。
+
+## 什么是"OV5640 兼容模组"
+
+OV5640 是 OmniVision 500 万像素 DVP 传感器，自带 AF，需上传约 4KB AF 固件微码到片内 RAM。市场上大量"OV5640 AF 模组"并非原厂芯片，而是兼容/替代芯片（AX5640、FD5640、FB5640 等），引脚和寄存器兼容，但有实际差异：SCCB 时序裕量、AF 固件 ACK 行为、VCM 驱动器、镜头行程、发热和噪声特性都可能不同。因此不要把某块板子的 VCM 值、XCLK、超时、fallback 阈值直接照搬到另一块板子。
+
+## 如何用本 skill
+
+1. 先按下面的**症状诊断决策树**定位问题类别。
+2. 读对应的 `references/<文件>.md` 获取根因、实测数据、代码级方案。
+3. 涉及具体寄存器/数值时查 `references/registers.md`。
+4. 如果用户正在处理本 workspace，再对照 `firmware/src/main.cpp` 和 `firmware/lib/esp32-camera/sensors/ov5640_af.c` 确认当前实现。若用户是在别的项目/别的 PCB 上排障，把本项目代码只当作一个实现样例。
+
+## 症状诊断决策树
+
+### 症状 A：AF 对不上焦 / 画面模糊
+
+最常见、最严重。先读 `references/af-focus.md`。
+
+1. **读 `0x3029` 确认 AF 固件已加载**：应为 `0x70`（IDLE）。不是 → 固件没加载/加载失败，见 af-focus.md「AF 固件加载基础」。
+2. **AF 报 FOCUSED 但画面模糊（假对焦）**：AF 报 `0x3029=0x10` 但画面软。读 VCM（`0x3603`/`0x3602`），再和该模组的距离-VCM 标定对比：
+   - 若 VCM 落在明显不符合拍摄距离的端点区间 → **假对焦**（爬坡局部极值陷阱）。见 af-focus.md。
+   - 通用修法是先做 VCM sweep 标定，再选择 AF 前 seed、假对焦阈值和手动 fallback 值；不要直接照搬本项目的阈值。
+   - 本项目 AX5640 样例：AF 前 seed=500；fakeFocus 主路径阈值<250/fallback=384；near-retry 兜底阈值<180/fallback=440。它们是可复测起点，不是通用值。
+3. **确认不是连续 AF**：正常使用**不要**启用连续 AF（`0x3022=0x04`），会持续发热。预览只构图，拍照前单次 AF（`0x3022=0x03`）。
+4. **AF 超时后"永久跳过"**：超时后状态标志没清，后续 AF 全被跳过。见 af-focus.md「AF 超时状态损坏」。
+
+### 症状 B：SCCB / I2C 通信 NACK
+
+先读 `references/sccb-xclk-power-noise.md`。
+
+1. **降 SCCB 时钟**：克隆模组 400kHz 不可靠（AF 固件 4077 字节批量写入 NACK），默认用 ~100kHz。
+2. **检查上拉电阻**：SIOC/SIOD 是否外部上拉到 DOVDD。
+3. **PCB 走线**：SCCB 是否离 XCLK/PCLK 太近。无示波器时用 SCCB 压力测试命令跑 50+ 次覆盖各种工作状态，要求零 NACK。
+
+### 症状 C：模组发热 / 待机功耗高
+
+先读 `references/sccb-xclk-power-noise.md`「电源管理」。
+
+1. 确认不在使用时已休眠：检查 PWDN、XCLK、DVP、AF MCU 状态。
+2. 暖待机（PWDN）超 30 秒应转硬休眠（`esp_camera_deinit`）。
+3. 确认没有连续 AF 在跑。
+4. 把 XCLK 当作排查变量：对比不同 XCLK 下温升、粉线和成像清晰度，但不要默认认定高 XCLK 一定是根因。
+
+### 症状 D：画面粉色/紫色竖线 / 暗光噪点
+
+先读 `references/sccb-xclk-power-noise.md`「粉线/噪点」。
+
+粉线是**硬件/模组层面问题，不能靠后处理根治**。排查顺序：先看模组批次/质量和用户实测反馈 → 对比温度、XCLK、增益（`0x350A`/`0x350B`）和供电状态 → 再决定是降 XCLK、限制 gain ceiling，还是接受该模组在高 XCLK 下的效果。
+
+### 症状 E：曝光 / 防抖问题
+
+先读 `references/exposure-antishake.md`。
+
+- 设了曝光上限但 AEC 仍超限 → AEC band 模式绕过，需同时限 band 数（`0x3A0D`/`0x3A0E`）。
+- 防抖和亮度矛盾 → 增益驱动的自适应防抖（按 `0x350A`/`0x350B` 增益切换长短曝光上限，0-5 级）。
+
+## reference 文件索引
+
+| 文件 | 何时读 |
+| --- | --- |
+| `references/af-focus.md` | AF 固件加载、假对焦、VCM 种子法、near-retry 重载、ACK 容错、AF 超时 |
+| `references/sccb-xclk-power-noise.md` | SCCB NACK、XCLK/发热/粉线、PWDN 暖待机/硬休眠、PCB 设计 |
+| `references/exposure-antishake.md` | AEC 绕过曝光上限、增益驱动自适应防抖 0-5 级 |
+| `references/registers.md` | AF/VCM/曝光寄存器速查 + 典型配置值（查数值时读） |
+
+## 给出方案时的原则
+
+- **这是排障咨询，不是代码任务。** 用户问的是"怎么回事、怎么修"，你要解释根因和方案。**不要用 Edit/Write 去改 firmware/src/main.cpp 或任何固件文件**——除非用户明确要求改代码。固件里通常已经有这些修复，用户需要的是理解，不是你重新实现一遍。
+- **区分通用规律和样例数值。** 通用规律是：读 AF 状态、读 VCM、做 VCM sweep、看 SCCB NACK、验证电源和 XCLK。样例数值是：某个 AX5640 模组的 VCM=384/500/550/608、某块 PCB 的 400kHz SCCB 失败率、某个固件的超时。样例数值只能作为起点，不能当作标准答案。
+- **本 workspace 的固件代码只对本 workspace 是最新事实来源。** 回答本项目问题时可先读 `firmware/src/main.cpp` 核对具体实现；回答通用 OV5640 问题时，不要把当前项目实现当作通用结论。
+- **标注实测边界**：区分"实测验证过"和"推测/未测"。涉及具体 VCM 值、寄存器值、耗时，说明来自哪个模组、什么条件。
+- **不要把克隆模组的容错当原厂 OV5640 的通用做法**：原厂芯片可能不需要这些容错，反过来克隆模组没有这些容错会踩坑。
+- **配置项要查是否真正接入算法。** App/串口/状态 JSON 里出现 `near_retry_vcm_code`、`AF XCLK` 等字段，只能证明有配置链路；必须检查固件是否在实际 AF 路径使用它，不能默认“设置了就生效”。
+- **代码级方案只作为定位线索**：本项目函数名如 `sendOv5640AfCommandStart`、`runOv5640NearRetryAutofocus`、`runOv5640SingleAutofocusCycle`、`setOv5640ManualVcmPosition` 可用于定位实现，但跨项目应映射到等价的 AF command / VCM write / SCCB read-write 逻辑。
