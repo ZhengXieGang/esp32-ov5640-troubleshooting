@@ -4,16 +4,21 @@
 
 经验模组：AX5640 500W-V11、FD5640。MC5640 未实测。
 
+> **重要更新（2026-06 实测）：AF 假对焦的一个关键根因是 XCLK 频率。** AF 固件微码按 24MHz XCLK 编译，非 24MHz 下 AF 内部时序错乱导致假对焦，且不同模组敏感度差异大。详见下方「XCLK 与 AF 假对焦」章节。排查 AF 假对焦时，**先确认 AF 时 XCLK=24MHz**，再查 seed/fallback。
+
 ## 目录
 
 1. [AF 固件加载基础](#af-固件加载基础)
-2. [假对焦（爬坡局部极小值陷阱）](#假对焦爬坡局部极小值陷阱)
-3. [VCM 种子法（通用方法）](#vcm-种子法通用方法)
-4. [near-retry 固件重载路径](#near-retry-固件重载路径)
-5. [假对焦直接 fallback（阈值需标定）](#假对焦直接-fallback阈值需标定)
-6. [AF 固件运行后 VCM 驱动模式问题（已知限制）](#af-固件运行后-vcm-驱动模式问题已知限制)
-7. [克隆模组 ACK 不清零容错](#克隆模组-ack-不清零容错)
-8. [AF 超时后状态永久损坏](#af-超时后状态永久损坏)
+2. [XCLK 与 AF 假对焦（关键根因）](#xclk-与-af-假对焦关键根因)
+3. [假对焦（爬坡局部极小值陷阱）](#假对焦爬坡局部极小值陷阱)
+4. [VCM 种子法（通用方法）](#vcm-种子法通用方法)
+5. [near-retry 固件重载路径](#near-retry-固件重载路径)
+6. [假对焦直接 fallback（阈值需标定）](#假对焦直接-fallback阈值需标定)
+7. [AF 固件运行后 VCM 驱动模式问题（已知限制）](#af-固件运行后-vcm-驱动模式问题已知限制)
+8. [克隆模组 ACK 不清零容错](#克隆模组-ack-不清零容错)
+9. [AF 超时后状态永久损坏](#af-超时后状态永久损坏)
+10. [不要用离散 VCM 扫描替代 AF](#不要用离散-vcm-扫描替代-af)
+11. [AFC edge window 不可 host 控制](#afc-edge-window-不可-host-控制)
 
 ---
 
@@ -58,6 +63,39 @@ OV5640 AF 依赖约 4KB 级固件微码，通过 SCCB 加载到传感器内部 A
 | 其他非 0x70/0x10 | BUSY（进行中） |
 
 > **重要：正常使用不要启用连续 AF。** 连续 AF 让镜头马达和 AF MCU 持续工作，导致发热和功耗。预览只构图，拍照前执行一次单次 AF。
+
+---
+
+## XCLK 与 AF 假对焦（关键根因）
+
+**这是 2026-06 实测发现的最重要根因之一，排查 AF 假对焦时应优先检查。**
+
+**现象：** AF 报 FOCUSED（`0x3029=0x10`），但 VCM 停在近端假峰（如 42/14/128/156），画面模糊。VCM seed 到 500 后 AF 仍往近端跑，无法纠正。
+
+**根因：** OV5640 AF 固件微码（约 4KB）是 OmniVision 针对 **24MHz XCLK** 编译的。固件内部的所有时序计算（曝光行数、帧率、AF 爬坡采样间隔、VCM 步进时序）都基于 24MHz 时钟。当 XCLK 不是 24MHz 时，这些时序偏差（如 20MHz 偏差 ~17%），AF 爬坡的采样和判断逻辑错乱，导致停在错误位置假对焦。
+
+**关键发现：不同模组对 XCLK 偏差的敏感度差异极大。**
+
+| 模组 | AF XCLK=20MHz | AF XCLK=24MHz |
+| --- | --- | --- |
+| AX5640 500W-V11 | AF 正常（vcm=256，图片清晰） | AF 正常 |
+| FD5640 | **稳定假对焦**（vcm=42/14/128/156，近端假峰，图片糊） | **AF 正常**（vcm=779/114，图片清晰） |
+
+FD5640 对 XCLK 偏差敏感，AX5640 不敏感。这符合克隆模组时序裕量更窄的普遍规律。
+
+**验证方法：**
+1. 把 AF 时 XCLK 设成 24MHz（本项目通过 `CAM_CONFIG_XCLK <capture> 24` 或 app AF XCLK 设置）。
+2. 同一场景、同一距离拍一张，看 AF 选的 VCM 和图片清晰度。
+3. 对比非 24MHz 下的结果。如果 24MHz 下 AF 正常、非 24MHz 下假对焦 → 根因确认。
+
+**修法：** AF 阶段临时把 XCLK 切到 24MHz（AF XCLK boost），AF 完成后恢复到 app 配置的捕获 XCLK（通常更低，如 12-16MHz，用于控制发热/噪点）。本项目实现：`captureStableJpegFrame` 里 AF 前 `applyCameraXclkMhz(afXclkMhz)`，AF 后 `applyCameraXclkMhz(restoreXclkMhz)`。
+
+**注意：**
+- AF XCLK 必须用 app 配置值（`gConfig.cameraAfXclkMhz`），不能写死常量，否则 app 设置不生效。
+- 24MHz 下 AF 可能不报标准 `0x10` FOCUSED（FD5640 实测出现过 `0xb0`），但图片仍清晰——克隆模组 ACK/状态容错问题，不影响实际对焦。看图片清晰度为准，不要只看状态码。
+- 24MHz AF 耗时约 4600ms（FD5640 实测），比 20MHz 略慢但可接受。
+
+> **排查 AF 假对焦的优先顺序：先查 XCLK（是否 24MHz）→ 再查 seed → 再查 fallback。** XCLK 是最容易被忽略但影响最大的根因。
 
 ---
 
@@ -286,9 +324,44 @@ bool commandAccepted =
 
 ---
 
+## 不要用离散 VCM 扫描替代 AF
+
+**这是 2026-06 排障中走过的弯路，记录在此避免重蹈覆辙。**
+
+当 AF 假对焦难以纠正时，一个诱人的错误方案是：绕过 AF，用几个固定 VCM 候选点逐个拍图测锐度，选锐度最高的作为对焦点。
+
+**为什么这是错误方案：**
+
+1. **离散点无法覆盖连续距离。** 候选集如 {250,350,450} 只对 20cm/15cm/10cm 清晰，拍 12cm（真焦点 ~400）或 18cm（真焦点 ~300）时，选最近的候选点仍离焦。用户反馈"只有特定距离清晰"。
+2. **慢。** 每个候选点要 VCM settle + 丢弃帧 + 采样帧，3 点 ~10s，4-5 点 13-20s。而 AF 本身只要 ~5s。
+3. **scan 循环锐度测量不可靠。** 连续 VCM 步进后 AEC 没收敛就采样，锐度系统性偏低（实测同 VCM scan=249 vs 手动=320，差 70 分），导致选峰不准。加 discard 帧无效（AEC 需要主动重设 ceiling 触发收敛，不是多丢几帧）。
+4. **官方文档没有这种做法。** OmniVision AF 应用笔记的方案是让 AF 正常工作（必要时配合曝光/闪光灯），不是绕过 AF。
+
+**正确方向：** 让 AF 本身工作——XCLK 24MHz + VCM seed。AF 能自适应连续距离、只要 ~5s、且准。只有在 AF 确实不可救（已验证 XCLK/seed/窗口都无效）时，才用 fakeFocus fallback 保底，且要明确告知用户那是单点覆盖、有距离限制。
+
+---
+
+## AFC edge window 不可 host 控制
+
+**2026-06 实测发现：AF 固件内部自己维护 AFC edge window 寄存器（`0x6000-0x6014`），host 写入会被覆盖。**
+
+**背景：** datasheet table 7-30 定义了 AFC edge windows（5 个可编程窗口，`0x6000-0x6014`），控制 AF hill-climb 在哪收集对比度统计。理论上把窗口设到中心主体区域、忽略亮背景，能让 AF 不被背景带偏。
+
+**实测结果：**
+- host 写入 `0x6000-0x6004`（window0 坐标）后，发 `0x3022=0x12` 重载区域。
+- AF 运行后读回 `0x6000-0x6004`，值已被固件改回它自己的默认值（如 `[0x40,0x2c,0x5e,0x77]`），不是 host 写入的值。
+- `0x3022=0x12` 重载反而让固件重新初始化窗口到默认值。
+
+**结论：** AFC edge window 不是 host 可控的杠杆（至少在当前 AF 固件版本 + 这些克隆模组上）。不要尝试通过写 `0x6000-0x6014` 来约束 AF 统计区域。
+
+**另一个坑：`0x5030-0x5034` 是画框显示寄存器，不是 AF 统计窗口。** datasheet 里 `0x5030` 系列是 "Draw Window" 控制（在画面上画框给用户看），不影响 AF hill-climb 的锐度测量。不要把 `0x5030` 当 AF 窗口用。
+
+---
+
 ## 参考
 
 - 本项目 AF 驱动：`firmware/lib/esp32-camera/sensors/ov5640_af.c`
 - 本项目 AF 固件微码：`firmware/lib/esp32-camera/sensors/private_include/ov5640_af_firmware.h`
 - 本项目 AF 调用层：`firmware/src/main.cpp`（函数名：`sendOv5640AfCommandStart`、`runOv5640NearRetryAutofocus`、`runOv5640SingleAutofocusCycle`、`setOv5640ManualVcmPosition`）
 - Espressif `esp32-camera` OV5640 驱动：<https://github.com/espressif/esp32-camera/blob/master/sensors/ov5640.c>
+- OmniVision OV5640 AF 应用笔记（DVP R2.13C / MIPI R2.15）：如有合法访问权限，可用于核对 AF 固件加载、AF 命令和时钟假设
