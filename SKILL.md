@@ -27,7 +27,8 @@ OV5640 是 OmniVision 500 万像素 DVP 传感器，自带 AF，需上传约 4KB
 1. 先按下面的**症状诊断决策树**定位问题类别。
 2. 读对应的 `references/<文件>.md` 获取根因、实测数据、代码级方案。
 3. 涉及具体寄存器/数值时查 `references/registers.md`。
-4. 如果用户正在处理本 workspace，再对照 `firmware/src/main.cpp` 和 `firmware/lib/esp32-camera/sensors/ov5640_af.c` 确认当前实现。若用户是在别的项目/别的 PCB 上排障，把本项目代码只当作一个实现样例。
+4. 需要官方依据时先读 `references/ov5640-dvp-r2.13c-map.md`，再按索引打开 skill 内置的 `references/ov5640-dvp-r2.13c.pdf` 对应章节。不要一次性读整本 PDF。
+5. 如果用户正在处理本 workspace，再对照 `firmware/src/main.cpp` 和 `firmware/lib/esp32-camera/sensors/ov5640_af.c` 确认当前实现。若用户是在别的项目/别的 PCB 上排障，把本项目代码只当作一个实现样例。
 
 ## 症状诊断决策树
 
@@ -64,6 +65,8 @@ OV5640 是 OmniVision 500 万像素 DVP 传感器，自带 AF，需上传约 4KB
 3. 确认没有连续 AF 在跑。
 4. 把 XCLK 当作排查变量：对比不同 XCLK 下温升、粉线和成像清晰度，但不要默认认定高 XCLK 一定是根因。
 
+暖待机的“安全”状态不能只看 PWDN：至少要确认 PWDN 已拉高、DVP/DMA 已停、XCLK 已停止/拉低且软件跟踪值为 0、AF 任务已停。官方 DVP R2.13C 的 power down 顺序是先拉高 PWDN，再等待 0.1ms 后拉低 XCLK；唤醒时先加 XCLK，0.1ms 后再拉低 PWDN。
+
 ### 症状 D：画面粉色/紫色竖线 / 暗光噪点
 
 先读 `references/sccb-xclk-power-noise.md`「粉线/噪点」。
@@ -97,6 +100,8 @@ OV5640 是 OmniVision 500 万像素 DVP 传感器，自带 AF，需上传约 4KB
 | `references/sccb-xclk-power-noise.md` | SCCB NACK、XCLK/发热/粉线、PWDN 暖待机/硬休眠、PCB 设计 |
 | `references/exposure-antishake.md` | AEC 绕过曝光上限、增益驱动自适应防抖 0-5 级 |
 | `references/registers.md` | AF/VCM/曝光寄存器速查 + 典型配置值（查数值时读） |
+| `references/ov5640-dvp-r2.13c-map.md` | 需要官方 PDF 依据时先读；按症状定位到 `ov5640-dvp-r2.13c.pdf` 的特定章节 |
+| `references/ov5640-dvp-r2.13c.pdf` | OV5640 DVP R2.13C 官方应用指南；只按 map 的章节路由读取 |
 
 ## 给出方案时的原则
 
@@ -105,7 +110,10 @@ OV5640 是 OmniVision 500 万像素 DVP 传感器，自带 AF，需上传约 4KB
 - **本 workspace 的固件代码只对本 workspace 是最新事实来源。** 回答本项目问题时可先读 `firmware/src/main.cpp` 核对具体实现；回答通用 OV5640 问题时，不要把当前项目实现当作通用结论。
 - **标注实测边界**：区分"实测验证过"和"推测/未测"。涉及具体 VCM 值、寄存器值、耗时，说明来自哪个模组、什么条件。
 - **不要把克隆模组的容错当原厂 OV5640 的通用做法**：原厂芯片可能不需要这些容错，反过来克隆模组没有这些容错会踩坑。
-- **配置项要查是否真正接入算法。** App/串口/状态 JSON 里出现 `near_retry_vcm_code`、`AF XCLK` 等字段，只能证明有配置链路；必须检查固件是否在实际 AF 路径使用它，不能默认“设置了就生效”。
+- **官方文档是时序/寄存器依据，不是产品策略答案。** DVP R2.13C 说明 PWDN/XCLK 顺序、AF 命令/状态、release focus、gain/exposure/banding 计算；具体 XCLK 默认值、低光 gain ceiling、VCM seed/fallback、warm standby 超时仍必须按模组和产品实测决定。
+- **配置项要查是否真正端到端生效。** App/串口/状态 JSON 里出现 `near_retry_vcm_code`、`camera_af_xclk_mhz`、`camera_xclk_mhz`、`anti_shake_level`、低光 gain ceiling 等字段，只能证明有 UI/配置链路；必须检查解析、旧值快照、change detection、保存、状态 JSON、日志和实际算法调用。只改某个字段却不触发保存，是配置持久化 bug。
+- **区分 VCM seed 与 near-retry seed 语义。** 通用 AF 前 seed、near-retry 重载后 seed、fakeFocus fallback 是三个概念。不要因为字段名叫 `near_retry_vcm_code` 就把它复用成所有 AF 的起点，也不要在诊断里记录一个没有真实写入 VCM 的配置值。
+- **warm resume 的 AF retained 状态要保守。** `0x3029=0x70`（IDLE）和 `0x10`（FOCUSED）是已知可用状态；`0xFF` 是 SCCB/供电未就绪，`0x7F`/`0x7E`/`0x00`/未知值不能当作“固件已保留且可直接用”。不要把“非 0xFF”当作 AF ready。
 - **代码级方案只作为定位线索**：本项目函数名如 `sendOv5640AfCommandStart`、`runOv5640NearRetryAutofocus`、`runOv5640SingleAutofocusCycle`、`setOv5640ManualVcmPosition` 可用于定位实现，但跨项目应映射到等价的 AF command / VCM write / SCCB read-write 逻辑。
 - **换模组是区分模组问题 vs 驱动问题的最有效实验。** 当 AF 假对焦反复出现，换一个不同厂商的 OV5640 AF 兼容模组测同一固件。结论看图片清晰度（不是 VCM 绝对值，因为不同模组 VCM↔距离映射不同）。但先排除 XCLK：FD5640 在非 24MHz 下假对焦，换模组前先确认 AF XCLK=24MHz。
 - **不要用离散 VCM 扫描替代 AF。** 用固定 VCM 候选点扫锐度选峰，只能覆盖候选点对应的距离，中间距离糊，且慢。官方文档没有这种做法。正确方向是让 AF 工作（XCLK 24MHz + VCM seed）。如果 AF 确实不可救（已验证 XCLK/seed/窗口都无效），最后保底是 fakeFocus fallback（检测假对焦 VCM → 用标定值），但那是单点覆盖，应明确告知用户距离限制。

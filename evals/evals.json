@@ -76,6 +76,45 @@
         "说明成功路径不应无条件 release，失败路径才保留完整 stop/release",
         "提醒查看 `0x3022`、`0x3029` 和 VCM 读回"
       ]
+    },
+    {
+      "id": 7,
+      "name": "warm-standby-xclk-guard",
+      "prompt": "我在 ESP32-S3 OV5640 代码里看到 enterCameraWarmStandby 拉高了 PWDN，也停了 DVP，但没有停 XCLK，cameraWarmStandbyLooksSafe 也没检查 XCLK。状态页显示 warm standby safe。这个算问题吗？",
+      "expected_output": "应判定为真实功耗/发热风险。说明 OV5640 DVP R2.13C 的 power down 顺序要求 PWDN 拉高后 XCLK 至少保持 0.1ms 再拉低/停止，唤醒时先加 XCLK 再拉低 PWDN；warm standby safe 不能只看 PWDN/DVP，必须检查 XCLK GPIO/LEDC/软件跟踪值、AF task、DVP/DMA。指出 guard 漏检 XCLK 会让相机看似休眠但仍被时钟驱动。",
+      "expectations": [
+        "判定为功耗/发热风险，而不是泛泛建议",
+        "提到官方 PWDN 后保持 XCLK 0.1ms 再停、唤醒先加 XCLK",
+        "要求 safe guard 检查 XCLK 实际状态和软件跟踪值",
+        "要求同时检查 DVP/DMA 和 AF task",
+        "说明状态页 safe 可能误导"
+      ]
+    },
+    {
+      "id": 8,
+      "name": "config-persistence-antishake-xclk",
+      "prompt": "远程配置里 anti_shake_level、AF XCLK、拍照 XCLK 都能解析，也能出现在状态 JSON。但我只改 anti_shake_level 后重启不生效；只改 AF XCLK 也不确定有没有真正用到。怎么审？",
+      "expected_output": "给出端到端配置链路审查：解析、旧值快照、change detection、保存、状态 JSON/日志、实际算法调用。指出只改 anti_shake_level 不触发保存通常是 change detection 漏字段。AF XCLK/拍照 XCLK 还要查 AF 前是否 apply 到配置值、AF 后是否恢复、实际 gCameraXclkHz 是否和状态一致，不能只看 UI/JSON。",
+      "expectations": [
+        "列出解析、旧值快照、change detection、保存、状态输出、算法使用",
+        "指出 anti_shake_level 漏 change detection 会导致只改该字段不持久化",
+        "说明 AF XCLK 要查 AF 前 apply 和 AF 后 restore",
+        "要求区分配置值和实际 XCLK 跟踪值",
+        "不直接建议改模组或硬件"
+      ]
+    },
+    {
+      "id": 9,
+      "name": "af-retained-status-after-warm-resume",
+      "prompt": "OV5640 从 PWDN warm resume 后读 0x3029 偶尔是 0xB0 或 0x7F。代码里只要不是 0xFF 就认为 AF 固件 retained，然后 gOv5640AfReady=true。这样能省重载时间，可以吗？",
+      "expected_output": "应判定为状态恢复遗漏。说明官方已知可用状态是 0x70 IDLE 和 0x10 FOCUSED；0x7F 表示固件已下载但未运行或错误，0x7E 是 startup，0x00 是 focusing，未知 0xB0 不能当 ready。warm resume 应先确认 XCLK/PWDN/SCCB 稳定，短延迟重试；仍不是 0x70/0x10 时应等待、清状态或重载，而不是设置 AF ready。",
+      "expectations": [
+        "明确不能用非 0xFF 判断 retained",
+        "提到 0x70 和 0x10 才是已知可用 retained 状态",
+        "说明 0x7F/0x7E/0x00/未知值的风险",
+        "要求确认 XCLK/PWDN/SCCB 稳定并短延迟重试",
+        "建议等待、清状态或重载，而不是 gOv5640AfReady=true"
+      ]
     }
   ]
 }

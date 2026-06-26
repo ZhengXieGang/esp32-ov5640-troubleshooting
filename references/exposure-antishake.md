@@ -8,6 +8,8 @@
 
 1. [OV5640 AEC 绕过曝光上限](#ov5640-aec-绕过曝光上限)
 2. [增益驱动的自适应防抖](#增益驱动的自适应防抖)
+3. [配置持久化链路审查](#配置持久化链路审查)
+4. [低光粉线与 gain ceiling](#低光粉线与-gain-ceiling)
 
 ---
 
@@ -82,7 +84,33 @@ const uint16_t exposureCeilingRaw =
 
 ---
 
+## 配置持久化链路审查
+
+防抖、曝光和 XCLK 这类配置常见 bug 不是算法写错，而是配置链路漏了一环。审查一个字段是否真实生效时，按下面顺序走完：
+
+1. **解析**：远程配置/串口/App 是否把字段解析进 `gConfig` 或等价结构。
+2. **旧值快照**：拉取新配置前是否保存了旧值用于比较。
+3. **change detection**：该字段是否参与“配置是否变化”的判断。
+4. **保存**：变化后是否写入 NVS/flash/配置文件。
+5. **状态输出**：状态 JSON/日志是否输出保存后的值和实际使用值。
+6. **算法使用**：拍照/预览路径是否读取该字段，而不是仍用常量或旧默认值。
+
+`anti_shake_level` 是典型检查项：如果它能解析、能用于 `preparePreCaptureDocumentExposure`，也能保存，但没有加入 `fetchRemoteConfig()` 或等价函数的 change detection，那么“只改防抖等级”不会触发持久化，重启后恢复旧值。`camera_af_xclk_mhz`、`camera_xclk_mhz`、低光 gain ceiling 也按同一链路审查。
+
+---
+
+## 低光粉线与 gain ceiling
+
+OV5640 DVP R2.13C 明确当前增益来自 `0x350A`/`0x350B`，gain ceiling 由 `0x3A18`/`0x3A19` 控制。低光粉线/紫线场景里，gain ceiling 是噪声放大的关键旋钮。
+
+文档拍摄默认增益上限和低光保守增益上限应分开审查：文档场景为了可读性可能允许约 6x（如 `0x0060`），低光粉线保护可能需要更低（如 `0x0030`）。如果把低光分支也提高到和普通文档分支一样的上限，暗光亮度会提高，但会削弱粉线/竖线保护，特别是在高 XCLK、温升或供电噪声同时存在时。
+
+排查时记录三件事：`before.gainRaw` / `after.gainRaw`、实际写入的 `0x3A18`/`0x3A19`、低光分支选择原因（例如 `lowLightHasGainHeadroom`）。不要只看最终 JPEG 亮度判断配置正确。
+
+---
+
 ## 参考
 
 - 本项目防抖/曝光逻辑：`firmware/src/main.cpp` 的 `preparePreCaptureDocumentExposure`
 - 寄存器速查：`registers.md`
+- OmniVision OV5640 DVP R2.13C：先读 `references/ov5640-dvp-r2.13c-map.md`，再打开 `references/ov5640-dvp-r2.13c.pdf` 的 4.11 gain/shutter/capture flow 和附录 banding filter 计算

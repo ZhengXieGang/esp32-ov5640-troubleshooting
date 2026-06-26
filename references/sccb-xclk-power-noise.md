@@ -34,7 +34,7 @@
 
 PCB 设计阶段降低 SCCB 不稳定风险：
 
-1. **SIOC/SIOD 外部上拉到 DOVDD**，阻值可调（预留 2.2k / 3.3k / 4.7k 焊盘位）。
+1. **SIOC/SIOD 外部上拉到 DOVDD**，官方 DVP R2.13C 给的标准值是 5.1k；实际 PCB 可预留 2.2k / 3.3k / 4.7k / 5.1k 焊盘位做边沿和功耗折中。
 2. **SIOC/SIOD 和 XCLK/PCLK 预留串联阻尼位**（0Ω 起步，可换 22–33Ω）。
 3. **SCCB 走线远离 XCLK/PCLK 长距离平行**，避免串扰。
 4. **保证相机 DOVDD/AVDD/DVDD/AFVDD 近端去耦**，每个电源脚旁 100nF + 1µF。
@@ -64,6 +64,8 @@ XCLK 影响传感器工作速度，也可能影响发热和噪声，但不是粉
 **预览 XCLK 通常应更低**，预览只构图，不需要高分辨率高刷新。
 
 **配置链路审查：** App 里有 `AF XCLK` / `拍照 XCLK` 滑条不等于算法已生效。要看固件是否在单次 AF 前切 XCLK、AF 后恢复、恢复后重新检查 `0x3029`，并在日志/状态里区分配置值和实际 `gCameraXclkHz`。**特别注意：固件里 AF XCLK 必须用 `gConfig.cameraAfXclkMhz`（app 配置值），不能写死常量——否则 app 设置不生效（本项目曾因写死 `kOv5640ProductionAfXclkMhz` 导致 app AF XCLK 设置被忽略）。**
+
+持久化也要端到端审查：`AF XCLK` 和 `拍照 XCLK` 至少要同时覆盖配置解析、旧值快照、change detection、保存、状态 JSON、拍照前实际 `applyCameraXclkMhz()`、AF 后恢复。只看 UI 有滑条或状态 JSON 有字段，不足以证明设备重启后仍会按该值工作。
 
 ---
 
@@ -96,12 +98,16 @@ XCLK 影响传感器工作速度，也可能影响发热和噪声，但不是粉
 电池供电设备相机不用时必须休眠。但 AF 固件加载 ~2s，频繁重载影响体验。
 
 **PWDN 暖待机（短时间）：**
-- 拉高 PWDN 引脚，停 XCLK，停 DVP 输出。
+- 停止 AF 任务/命令，停止 DVP/DMA 输出。
+- 拉高 PWDN 引脚；官方 DVP R2.13C 要求 PWDN 拉高后 XCLK 至少再保持 0.1ms，然后才能拉低/停止 XCLK。
+- 停止 XCLK，并把软件跟踪值（例如 `gCameraXclkHz`）同步置 0。
 - 保留 `esp_camera` 初始化状态和 AF 固件微码。
-- 恢复时拉低 PWDN + 重启 XCLK，读 `0x3029` 确认 AF 固件仍在（应为 `0x70` IDLE）。
+- 恢复时先加 XCLK，等待至少 0.1ms，再拉低 PWDN；随后读 `0x3029` 确认 AF 固件仍在（优先接受 `0x70` IDLE 或 `0x10` FOCUSED）。
 - 恢复快（实测 ~177ms）。
 - 适合 30 秒内可能重进取景的场景。
 - 超时（如 30 秒）后自动转硬休眠。
+
+**warm standby safe guard 审查：** 函数名如果像 `cameraWarmStandbyLooksSafe` / `inactiveCameraSleepGuard`，不能只检查 PWDN 或 DVP 状态。安全条件至少应包含：PWDN 已 assert、DVP/DMA 已停、XCLK GPIO/LEDC 已停且软件跟踪值为 0、AF task 未运行、无预览/拍照 session 持有相机。若 guard 忽略 XCLK，可能出现“看起来已 PWDN，实际仍给传感器送时钟”的长期发热/耗电回归。
 
 **warm resume 的 SCCB 细节：** PWDN 释放后立刻读 SCCB 可能读到瞬态错误（如 `0xFF`）并误判 AF 固件丢失。通用做法是加短 settle 后再读，失败时再延迟重试一次；如果重试恢复，说明模组唤醒偏慢，不要马上付出 2s 微码重载代价。
 
@@ -136,7 +142,7 @@ XCLK 影响传感器工作速度，也可能影响发热和噪声，但不是粉
 1. 停止 AF（release / hold MCU reset）。
 2. 停止 DVP 输出。
 3. PWDN 拉高。
-4. 停止 XCLK。
+4. 等待至少 0.1ms，停止 XCLK，并把软件跟踪值置 0。
 5. DVP 信号脚设为高阻（避免漏电）。
 6. 硬休眠则 `esp_camera_deinit()`。
 
@@ -154,4 +160,5 @@ XCLK 影响传感器工作速度，也可能影响发热和噪声，但不是粉
 
 - 本项目电源管理：`firmware/src/main.cpp` 的 `forceCameraHardwareSleep`、`prepareCameraForDeepSleep` 和 PWDN 控制逻辑
 - 本项目硬件经验：`references/ax5640_ov5640_pico_notes.md`
+- OmniVision OV5640 DVP R2.13C：先读 `references/ov5640-dvp-r2.13c-map.md`，再打开 `references/ov5640-dvp-r2.13c.pdf` 的 SIO_C/SIO_D 上拉、PWDN/XCLK power down/up、PWDN 高电平时 DVP 输出三态章节
 - `esp32-camera` OV5640 发热 issue：<https://github.com/espressif/esp32-camera/issues/467>

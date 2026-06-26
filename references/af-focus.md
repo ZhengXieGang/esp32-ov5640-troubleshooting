@@ -16,10 +16,11 @@
 6. [假对焦直接 fallback（阈值需标定）](#假对焦直接-fallback阈值需标定)
 7. [AF 固件运行后 VCM 驱动模式问题（已知限制）](#af-固件运行后-vcm-驱动模式问题已知限制)
 8. [克隆模组 ACK 不清零容错](#克隆模组-ack-不清零容错)
-9. [release-focus 与拍照后归位声](#release-focus-与拍照后归位声)
-10. [AF 超时后状态永久损坏](#af-超时后状态永久损坏)
-11. [不要用离散 VCM 扫描替代 AF](#不要用离散-vcm-扫描替代-af)
-12. [AFC edge window 不可 host 控制](#afc-edge-window-不可-host-控制)
+9. [warm resume / retained 状态判定](#warm-resume--retained-状态判定)
+10. [release-focus 与拍照后归位声](#release-focus-与拍照后归位声)
+11. [AF 超时后状态永久损坏](#af-超时后状态永久损坏)
+12. [不要用离散 VCM 扫描替代 AF](#不要用离散-vcm-扫描替代-af)
+13. [AFC edge window 不可 host 控制](#afc-edge-window-不可-host-控制)
 
 ---
 
@@ -54,14 +55,19 @@ OV5640 AF 依赖约 4KB 级固件微码，通过 SCCB 加载到传感器内部 A
 | `0x01` → `0x08` | Release Focus（先写 0x01 再写 0x08） |
 | `0x03` | 单次自动对焦（Single AF） |
 | `0x04` | 连续自动对焦（Continuous AF） |
+| `0x06` | 暂停对焦过程，让镜头保持在当前对焦位置 |
+| `0x12` | 重设对焦区域 |
 
-**固件状态值：**
+**固件状态值（DVP R2.13C 4.10.2）：**
 
 | 值 | 含义 |
 | --- | --- |
-| `0x70` | IDLE（固件就绪） |
-| `0x10` | FOCUSED（对焦完成） |
-| 其他非 0x70/0x10 | BUSY（进行中） |
+| `0x7F` | 固件已下载但未运行，或 MCU 关闭/固件错误；不能当作 ready |
+| `0x7E` | STARTUP，固件初始化中 |
+| `0x70` | IDLE，镜头在初始/无穷远位置；可视为 AF 固件保留成功 |
+| `0x00` | FOCUSING，自动对焦中 |
+| `0x10` | FOCUSED，对焦完成；可视为 AF 固件保留成功 |
+| 其他值 | 克隆模组未知/扩展状态；代码里按 busy/unknown 处理，不能仅因“非 0xFF”就当作 ready |
 
 > **重要：正常使用不要启用连续 AF。** 连续 AF 让镜头马达和 AF MCU 持续工作，导致发热和功耗。预览只构图，拍照前执行一次单次 AF。
 
@@ -176,6 +182,14 @@ if (command == AF_TRIG_SINGLE_AUTO_FOCUS) {
 
 **如何选 seed：** seed 应落在目标工作距离的中间区间，而不是极近或极远端。以本项目 AX5640 为例，500 能覆盖 10–40cm 常用文档拍摄范围；但在另一颗镜头上，500 可能并不是合理起点。选择前先用手动 VCM sweep 找 15cm、25cm、35cm 的清晰峰值。
 
+**配置语义不要混用：**
+
+- 通用 AF 前 seed：每次发 `0x3022=0x03` 前用于避免从近端假峰起步，应有清楚的 `af_seed_vcm_code` 或等价语义。
+- near-retry 重载后 seed：只属于“AF 搜索过但失败 → 重载 AF 固件 → 再试”的路径。
+- fakeFocus fallback：AF 已报 FOCUSED 但 VCM 落在假峰后，直接写到主用距离标定值。
+
+如果固件把 `near_retry_vcm_code` 当成通用 AF seed 使用，或在 near-retry 诊断里记录 `0`/默认值但实际 seed 来自另一个字段，要按配置语义 bug 处理。审查时看 `setOv5640ManualVcmPosition` 或等价 VCM 写函数的真实调用点，不要只看字段名。
+
 **VCM 读写函数（`setOv5640ManualVcmPosition` / `readOv5640VcmPosition`）：**
 
 - 读：`((0x3603 & 0x3F) << 4) | ((0x3602 >> 4) & 0x0F)`
@@ -213,7 +227,9 @@ waitOv5640SingleAutofocusFocused(sensor, remainingTimeoutMs, context);
 
 **near-retry 只在 AF 真的搜索过（`sawActivity`）但失败时进入。** 命令根本没被接受的情况通常应先排 SCCB/ACK/固件加载，不要盲目套 VCM seed。
 
-**配置链路审查：** 如果 App、串口或 JSON 里有 `near_retry_vcm_code` / `manual_vcm` 之类配置，必须确认它真的被 AF 代码使用。检查点包括：配置解析、持久化、传入 `setOv5640ManualVcmPosition` 或等价 VCM 写函数、日志里打印的是“实际使用值”而不是“配置值”。否则它只是 UI/状态字段，不能当作对焦算法已经可调。
+**配置链路审查：** 如果 App、串口或 JSON 里有 `near_retry_vcm_code` / `manual_vcm` 之类配置，必须确认它真的被对应 AF 路径使用。检查点包括：配置解析、持久化、传入 `setOv5640ManualVcmPosition` 或等价 VCM 写函数、日志里打印的是“实际使用值”而不是“配置值”。否则它只是 UI/状态字段，不能当作对焦算法已经可调。
+
+特别注意 `near_retry_vcm_code` 的命名边界：它应该只描述 near-retry 重载后的 seed。如果想调普通单次 AF 的起点，应单独建 `af_seed_vcm_code` 或等价字段，并在普通 AF start 路径中使用。
 
 ---
 
@@ -312,6 +328,22 @@ bool commandAccepted =
 
 ---
 
+## warm resume / retained 状态判定
+
+PWDN 暖待机恢复后，固件可能真的保留，也可能因为 SCCB 尚未稳定、AF MCU 处在 startup/busy/错误状态而读到误导值。代码里不能把“能读到某个非 `0xFF` 状态”直接等价为 AF ready。
+
+**保守判定：**
+
+- `0x70`（IDLE）和 `0x10`（FOCUSED）：已知可用，可以认为 AF 固件保留成功。
+- `0xFF`：优先按 SCCB/供电/XCLK 尚未就绪处理，先短延迟重试；连续失败再重载。
+- `0x7F`：固件已下载但未运行或错误，不应标记 ready。
+- `0x7E`：startup，继续等待或重载，不能立即发 AF。
+- `0x00` 或其他未知值：按 busy/unknown 处理；如果超过短窗口仍不回到 `0x70`/`0x10`，清状态或重载 AF 固件。
+
+**代码审查信号：** 函数名里有 `retained` / `looksRetained` / `warmResume` 时，重点查它是否只把 `0x70`/`0x10` 当作保留成功，以及是否在成功前确认 XCLK 已恢复、PWDN 已释放、SCCB 读数不是瞬态值。若逻辑是“`status != 0xFF` 即 retained”，这是状态恢复遗漏，会让后续 AF 跳过固件重载或在 busy/unknown 状态下发命令。
+
+---
+
 ## release-focus 与拍照后归位声
 
 **先按响声发生时机分流，不要直接把“咔哒一声”归因成 VCM 距离错了。**
@@ -406,4 +438,4 @@ bool commandAccepted =
 - 本项目 AF 固件微码：`firmware/lib/esp32-camera/sensors/private_include/ov5640_af_firmware.h`
 - 本项目 AF 调用层：`firmware/src/main.cpp`（函数名：`sendOv5640AfCommandStart`、`runOv5640NearRetryAutofocus`、`runOv5640SingleAutofocusCycle`、`setOv5640ManualVcmPosition`）
 - Espressif `esp32-camera` OV5640 驱动：<https://github.com/espressif/esp32-camera/blob/master/sensors/ov5640.c>
-- OmniVision OV5640 AF 应用笔记（DVP R2.13C / MIPI R2.15）：本项目 `references/mc5640/4参考资料/` 下有本地副本（NDA 机密文档）
+- OmniVision OV5640 AF 应用笔记：先读 `references/ov5640-dvp-r2.13c-map.md`，再打开 skill 内置 `references/ov5640-dvp-r2.13c.pdf` 的 4.10 AF 章节；本 workspace `references/mc5640/4参考资料/` 下另有 MIPI R2.15 副本
