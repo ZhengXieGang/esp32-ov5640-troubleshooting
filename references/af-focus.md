@@ -16,9 +16,10 @@
 6. [假对焦直接 fallback（阈值需标定）](#假对焦直接-fallback阈值需标定)
 7. [AF 固件运行后 VCM 驱动模式问题（已知限制）](#af-固件运行后-vcm-驱动模式问题已知限制)
 8. [克隆模组 ACK 不清零容错](#克隆模组-ack-不清零容错)
-9. [AF 超时后状态永久损坏](#af-超时后状态永久损坏)
-10. [不要用离散 VCM 扫描替代 AF](#不要用离散-vcm-扫描替代-af)
-11. [AFC edge window 不可 host 控制](#afc-edge-window-不可-host-控制)
+9. [release-focus 与拍照后归位声](#release-focus-与拍照后归位声)
+10. [AF 超时后状态永久损坏](#af-超时后状态永久损坏)
+11. [不要用离散 VCM 扫描替代 AF](#不要用离散-vcm-扫描替代-af)
+12. [AFC edge window 不可 host 控制](#afc-edge-window-不可-host-控制)
 
 ---
 
@@ -311,6 +312,47 @@ bool commandAccepted =
 
 ---
 
+## release-focus 与拍照后归位声
+
+**先按响声发生时机分流，不要直接把“咔哒一声”归因成 VCM 距离错了。**
+
+### 1) AF 刚开始就响
+
+这通常是 seed 跳变、镜头从默认位移动到起始位，或 slew mode / settle 时间过激进导致的振铃。先看：
+
+- 当前 VCM 是否从近端直接跳到 seed。
+- `0x3602` 的 slew mode 是否合理。
+- seed 是否离真实工作距离太远。
+
+### 2) AF 进行中反复响
+
+这更像命令循环、状态抖动或 release/start 互相打架，而不是“最终焦点不对”。
+
+优先看：
+
+- `0x3022` 是否被重复写入。
+- `0x3029` 是否在 IDLE / BUSY / FOCUSED 之间来回跳。
+- `0x3023` ACK 是否按预期清零。
+
+### 3) JPEG 已经成功、画面也清楚，随后才响
+
+这时优先怀疑：
+
+- `0x3022=0x08` release focus 被无条件执行。
+- 相机成功后立即 PWDN / deinit / AF MCU reset，导致镜头回到 home/default 位。
+
+**这类声音通常不是“VCM 距离不对”。** 如果照片已经清楚，说明拍照时的焦点大概率是对的，响声只是流程收尾把镜头放回去了。
+
+**成功路径建议：**
+
+- 成功抓到 JPEG 后，如果后续不再需要保持对焦状态，就只清命令/ACK/状态。
+- 不要为了“保险”在成功路径里再补一次 release focus。
+- 失败、取消、卡死、硬休眠路径仍保留完整 stop/release，用于确定性收尾。
+
+**本项目样例：** 成功抓帧后改用 no-release disarm，避免在 `capture-frame-grabbed` 这类成功路径上发送 `0x3022=0x08`；失败/硬睡眠路径仍保留完整 stop/release。跨项目时看的是原则，不是这个函数名。
+
+---
+
 ## AF 超时后状态永久损坏
 
 **现象：** AF 任务超时后，`gOv5640AfTaskRunning` 等状态标志没清除，导致后续所有 AF 操作被跳过（"AF 永久跳过" bug）。
@@ -364,4 +406,4 @@ bool commandAccepted =
 - 本项目 AF 固件微码：`firmware/lib/esp32-camera/sensors/private_include/ov5640_af_firmware.h`
 - 本项目 AF 调用层：`firmware/src/main.cpp`（函数名：`sendOv5640AfCommandStart`、`runOv5640NearRetryAutofocus`、`runOv5640SingleAutofocusCycle`、`setOv5640ManualVcmPosition`）
 - Espressif `esp32-camera` OV5640 驱动：<https://github.com/espressif/esp32-camera/blob/master/sensors/ov5640.c>
-- OmniVision OV5640 AF 应用笔记（DVP R2.13C / MIPI R2.15）：如有合法访问权限，可用于核对 AF 固件加载、AF 命令和时钟假设
+- OmniVision OV5640 AF 应用笔记（DVP R2.13C / MIPI R2.15）：本项目 `references/mc5640/4参考资料/` 下有本地副本（NDA 机密文档）

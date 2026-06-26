@@ -7,7 +7,7 @@
 | 地址 | 名称 | 说明 |
 | --- | --- | --- |
 | `0x3000` | MCU 控制 | `0x20` = 复位 AF MCU，`0x00` = 启动 AF MCU |
-| `0x3022` | CMD_MAIN | 主命令：`0x03` = 单次 AF，`0x04` = 连续 AF，`0x08` = release focus（先写 `0x01` 再写 `0x08`） |
+| `0x3022` | CMD_MAIN | 主命令：`0x03` = 单次 AF，`0x04` = 连续 AF，`0x08` = release focus（先写 `0x01` 再写 `0x08`，可能伴随镜头回位声） |
 | `0x3023` | CMD_ACK | 命令确认，`0x01` = 命令待处理，`0x00` = 已接受 |
 | `0x3024`–`0x3028` | PARA0–4 | 命令参数 |
 | `0x3029` | FW_STATUS | `0x70` = IDLE，`0x10` = FOCUSED，其他 = BUSY |
@@ -28,6 +28,8 @@
 - `0x3602 = ((code & 0x0F) << 4) | 0x09`
 - 写后 `delay(settleMs)`，读回 readback 校验 `readback == code`。
 - code 范围 0–1023，settle 限制 [20, 1200]ms。
+
+> **注意：** `0x3022=0x08` 是显式 release focus 动作，可能让镜头回到 home/default 位并发出可听见的归位声。照片已经清楚时，不要默认把它当成必要收尾。
 
 ## VCM 经验值样例（AX5640 vcm_sweep 实测）
 
